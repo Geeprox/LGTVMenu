@@ -1,0 +1,8 @@
+.artifacts/
+.build/
+.swiftpm/
+.DS_Store
+*.xcuserstate
+.env
+.env.*
+signing-identity
