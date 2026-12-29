@@ -18,6 +18,18 @@ private final class PendingCallback: @unchecked Sendable {
 }
 
 final class OperationDeadlineTests: XCTestCase {
+    func testAlreadyCancelledTaskDoesNotStartReceive() async {
+        let task = Task<Int, Error> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await OperationDeadline.run(seconds: 3600, cancel: {}) { reply in
+                XCTFail("Started I/O after cancellation")
+                reply(.success(42))
+            }
+        }
+        do { _ = try await task.value; XCTFail("Missing cancellation") }
+        catch { XCTAssertTrue(error is CancellationError) }
+    }
+
     func testTimeoutReturnsWithoutAnyCancellationCallback() async throws {
         let pending = PendingCallback()
         let began = ProcessInfo.processInfo.systemUptime
