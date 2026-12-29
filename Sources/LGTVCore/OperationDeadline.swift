@@ -24,26 +24,30 @@ private final class DeadlineGate<Value: Sendable>: @unchecked Sendable {
     private let cancel: @Sendable () -> Void
     private var continuation: CheckedContinuation<Value, Error>?
     private var result: Result<Value, Error>?
-    private var timer: DispatchWorkItem?
+    private var timer: DispatchSourceTimer?
     private var cancelRequested = false
 
     init(cancel: @escaping @Sendable () -> Void) { self.cancel = cancel }
 
     func start(_ continuation: CheckedContinuation<Value, Error>, seconds: Double,
                operation: @escaping @Sendable (@escaping @Sendable (Result<Value, Error>) -> Void) -> Void) {
-        let timer = DispatchWorkItem { [weak self] in
-            self?.finish(.failure(TVError.timeout), cancelOperation: true)
-        }
         lock.lock()
         if let result {
             lock.unlock()
             continuation.resume(with: result)
             return
         }
+        // Cancelling an asyncAfter work item leaves it queued until its deadline.
+        // Audio receives can finish thousands of times within their one-hour timeout.
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.setEventHandler { [weak self] in
+            self?.finish(.failure(TVError.timeout), cancelOperation: true)
+        }
+        timer.schedule(deadline: .now() + max(0.001, seconds))
         self.continuation = continuation
         self.timer = timer
+        timer.activate()
         lock.unlock()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.001, seconds), execute: timer)
         operation { [weak self] result in
             self?.finish(result, cancelOperation: false)
         }

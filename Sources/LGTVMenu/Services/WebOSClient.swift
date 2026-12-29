@@ -20,6 +20,10 @@ private final class TVTrustDelegate: NSObject, URLSessionDelegate, @unchecked Se
         return captured
     }
 
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        Task { @MainActor in WebOSClient.sessionsInvalidated += 1 }
+    }
+
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
@@ -42,6 +46,8 @@ private final class TVTrustDelegate: NSObject, URLSessionDelegate, @unchecked Se
 
 @MainActor
 final class WebOSClient {
+    private(set) static var sessionsCreated = 0
+    fileprivate(set) static var sessionsInvalidated = 0
     private let log = Logger(subsystem: "local.friday.LGTVMenu", category: "Pairing")
     private let session: URLSession
     private let socket: URLSessionWebSocketTask
@@ -58,10 +64,13 @@ final class WebOSClient {
         self.audioControl = audioControl
         trust = TVTrustDelegate(host: configuration.host, expected: configuration.certificateFingerprint, pairing: pairing)
         let options = URLSessionConfiguration.ephemeral
-        options.timeoutIntervalForRequest = 5
+        // Allow idle subscriptions to span the 15 s ping interval. Explicit
+        // OperationDeadline limits still bound connect, requests and ping replies.
+        options.timeoutIntervalForRequest = persistent ? 45 : 5
         options.timeoutIntervalForResource = persistent ? 3600 : (pairing ? 70 : 8)
         options.connectionProxyDictionary = [:]
         session = URLSession(configuration: options, delegate: trust, delegateQueue: nil)
+        Self.sessionsCreated += 1
         let scheme = configuration.useTLS ? "wss" : "ws"
         let port = configuration.useTLS ? 3001 : 3000
         let url = URL(string: "\(scheme)://\(configuration.host):\(port)/")!
@@ -146,11 +155,16 @@ final class WebOSClient {
             while true {
                 try Task.checkCancellation()
                 let bytes = try await receive(seconds: 3600)
-                guard let response = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-                      let id = response["id"] as? String, ["audio-status", "audio-volume"].contains(id) else { continue }
-                guard response["type"] as? String == "response",
-                      let payload = response["payload"] as? [String: Any], payload["returnValue"] as? Bool != false else { throw TVError.audioUnavailable }
-                onUpdate(payload)
+                try Task.checkCancellation()
+                // Drain temporary Foundation objects even when messages arrive in a burst.
+                try autoreleasepool {
+                    guard let response = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                          let id = response["id"] as? String, id == "audio-status" || id == "audio-volume" else { return }
+                    guard response["type"] as? String == "response",
+                          let payload = response["payload"] as? [String: Any],
+                          payload["returnValue"] as? Bool != false else { throw TVError.audioUnavailable }
+                    onUpdate(payload)
+                }
             }
         }
         var heartbeatFailure: Error?

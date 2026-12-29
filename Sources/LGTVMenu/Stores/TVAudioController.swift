@@ -38,6 +38,14 @@ final class TVAudioController: ObservableObject {
     private var started = false
     private var suspendedForPairing = false
     private var lastDiagnosticWrite: TimeInterval = 0
+    private var monitorAttempts: UInt64 = 0
+    private var subscriptionUpdates: UInt64 = 0
+    private var routeAttempts: Int64 = 0
+    private var monitorFailures: Int64 = 0
+    private var memoryTask: Task<Void, Never>?
+    private let startedAt = ProcessInfo.processInfo.systemUptime
+    private let diagnosticDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("LGTVMenu")
     private var lastFailureCode: Int = 0
     private var failedRouteKey: String?
 
@@ -48,6 +56,14 @@ final class TVAudioController: ObservableObject {
 
     func start() {
         guard !started else { return }; started = true
+        persistDiagnostics(force: true)
+        recordMemory()
+        memoryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 300_000_000_000) } catch { break }
+                self?.recordMemory()
+            }
+        }
         observe(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices) { [weak self] in self?.refreshHardware() }
         observe(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in self?.reconcileRoute() }
         TVController.shared.$configuration.sink { [weak self] value in
@@ -123,6 +139,10 @@ final class TVAudioController: ObservableObject {
     }
 
     func shutdown() {
+        // A second instance that failed to acquire the lock must not overwrite diagnostics.
+        guard started else { return }
+        memoryTask?.cancel(); memoryTask = nil
+        recordMemory()
         disconnectMonitor(); cancelRoute(restore: true)
         for (object, var address, block) in listeners { AudioObjectRemovePropertyListenerBlock(object, &address, .main, block) }
         listeners.removeAll()
@@ -139,14 +159,33 @@ final class TVAudioController: ObservableObject {
         try? data.write(to: url, options: .atomic)
     }
 
+    private func recordMemory() {
+        let memory = LGTVGetMemoryStats()
+        let sample: [String: Int64] = [
+            "time": Int64(Date().timeIntervalSince1970),
+            "build": Int64(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0,
+            "uptime_s": Int64(ProcessInfo.processInfo.systemUptime - startedAt),
+            "footprint_bytes": Int64(memory.footprintBytes), "heap_bytes": Int64(memory.heapBytes),
+            "sessions_created": Int64(WebOSClient.sessionsCreated),
+            "sessions_invalidated": Int64(WebOSClient.sessionsInvalidated),
+            "monitor_attempts": Int64(monitorAttempts), "monitor_failures": monitorFailures,
+            "subscription_updates": Int64(subscriptionUpdates), "route_attempts": routeAttempts,
+            "connected": connected ? 1 : 0, "forwarding": routing ? 1 : 0,
+            "io_callbacks": Int64(LGTVGetRouteStats().callbacks)
+        ]
+        try? MemoryHistory(directory: diagnosticDirectory).append(sample)
+    }
+
     private func diagnostics() -> [String: Any] {
         let stats = LGTVGetRouteStats(), current = AudioHardware.defaultOutput()
         let route = current == virtual?.device ? "virtual" : (outputs.first(where: { $0.id == selectedUID })?.device == current ? "selected_hdmi" : "other")
         return ["schema": 1, "timestamp": ISO8601DateFormatter().string(from: Date()),
                 "app_build": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown",
+                "process_id": ProcessInfo.processInfo.processIdentifier,
                 "bridge_enabled": enabled, "driver_loaded": driverInstalled,
                 "tv_audio_authorized": configuration?.audioControlGranted == true,
                 "tv_audio_connected": connected, "forwarding": routing, "default_route": route,
+                "monitor_attempts": monitorAttempts, "subscription_updates": subscriptionUpdates,
                 "tv_volume": state?.volume ?? -1, "tv_muted": state?.muted ?? true,
                 "io_callbacks": stats.callbacks, "forwarded_frames": stats.routedFrames,
                 "route_stage": forwarder.stage, "route_input_channels": forwarder.routeInputChannels,
@@ -161,8 +200,7 @@ final class TVAudioController: ObservableObject {
         guard force || now - lastDiagnosticWrite >= 2 else { return }
         lastDiagnosticWrite = now
         guard let data = try? JSONSerialization.data(withJSONObject: diagnostics(), options: [.prettyPrinted, .sortedKeys]) else { return }
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("LGTVMenu")
-        let url = directory.appendingPathComponent("audio-diagnostics.json")
+        let url = diagnosticDirectory.appendingPathComponent("audio-diagnostics.json")
         try? data.write(to: url, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
@@ -179,34 +217,53 @@ final class TVAudioController: ObservableObject {
               let configuration, configuration.audioControlGranted == true else { return }
         monitorTask = Task { [weak self] in
             guard let self else { return }
+            var retry = AudioMonitorRetry()
             while !Task.isCancelled {
+                var connectedAt: TimeInterval?
                 do {
                     guard let key = try await TVKeychain.read(configuration.keychainAccount) else { throw TVError.pairingRequired }
+                    try Task.checkCancellation()
+                    monitorAttempts += 1
                     let client = try WebOSClient(configuration: configuration, clientKey: key, pairing: false, audioControl: true, persistent: true)
                     monitor = client
+                    defer {
+                        // disconnectMonitor may already have closed this connection and started another.
+                        if monitor === client { client.close(); monitor = nil }
+                    }
                     try await client.connect(pairing: false)
                     let initial = try await client.audioState()
                     try Task.checkCancellation()
                     accept(initial)
                     connected = true
+                    connectedAt = ProcessInfo.processInfo.systemUptime
                     failedRouteKey = nil
                     persistDiagnostics(force: true)
                     log.notice("audio_status_connected")
                     reconcileRoute()
                     try await client.monitorAudio { [weak self] payload in
-                        guard let self, let update = TVAudioState.parse(payload, previous: self.state) else { return }
+                        guard let self else { return }
+                        self.subscriptionUpdates += 1
+                        // getStatus and getVolume often describe the same change. Avoid
+                        // publishing it to SwiftUI and notifying Core Audio twice.
+                        guard let update = TVAudioState.parse(payload, previous: self.state),
+                              update != self.state else { return }
                         self.accept(update)
                     }
                 } catch is CancellationError { break }
                 catch {
                     guard !Task.isCancelled else { break }
                     log.notice("audio_status_disconnected code=\((error as NSError).code, privacy: .public)")
-                    connected = false; message = error.localizedDescription
+                    monitorFailures += 1
+                    let shouldRestore = connected || routing || routeTask != nil || virtual?.device == AudioHardware.defaultOutput()
+                    if connected { connected = false }
+                    if message != error.localizedDescription { message = error.localizedDescription }
                     lastFailureCode = (error as NSError).code
-                    cancelRoute(restore: true)
+                    if shouldRestore { cancelRoute(restore: true) }
+                    else { persistDiagnostics() }
                 }
-                monitor?.close(); monitor = nil
-                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { break }
+                let duration = connectedAt.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+                let delay = retry.nextDelay(connectedFor: duration)
+                do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) } catch { break }
             }
         }
     }
@@ -265,6 +322,7 @@ final class TVAudioController: ObservableObject {
                         do {
                             if writer == nil {
                                 guard let key = try await TVKeychain.read(configuration.keychainAccount) else { throw TVError.pairingRequired }
+                                try Task.checkCancellation()
                                 let client = try WebOSClient(configuration: configuration, clientKey: key, pairing: false, audioControl: true, persistent: true)
                                 writer = client; try await client.connect(pairing: false)
                             }
@@ -332,6 +390,7 @@ final class TVAudioController: ObservableObject {
         message = "正在建立本机音频路由…"
         persistDiagnostics(force: true)
         let id = UUID(); routeID = id
+        routeAttempts += 1
         routeTask = Task {
             defer { if routeID == id { routeTask = nil; routeID = nil } }
             do {

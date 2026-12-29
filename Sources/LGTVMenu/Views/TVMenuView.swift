@@ -44,6 +44,10 @@ struct TVMenuView: View {
             HStack {
                 Button("设置…") { openWindow(id: "settings"); NSApp.activate(ignoringOtherApps: true) }
                 Spacer()
+                if let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
+                    Text("Build \(build)").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
                 Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q")
             }
         }

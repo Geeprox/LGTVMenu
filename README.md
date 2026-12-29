@@ -78,7 +78,8 @@ under ignored artifacts.
 For durable login startup, put the bundle in Applications, launch that copy,
 then enable **登录时启动 LG TV**. macOS may require approval in Login Items or
 Local Network settings. Signing defaults to ad hoc. For stable local updates,
-set `LGTV_SIGNING_IDENTITY` to an existing Apple-issued signing identity or pin it
+set `LGTV_SIGNING_IDENTITY` to the full 40-character certificate fingerprint shown
+by `security find-identity -v -p codesigning` or pin it
 in the `signing-identity` file inside the selected build directory. The local bundle is
 not notarized. Changing the signing identity may require explicit re-pairing.
 
@@ -147,6 +148,31 @@ They are not a documented Apple API contract. Installed lock, pre-password
 restoration, and post-lock audio behavior require physical acceptance separately
 from synthetic policy tests.
 
+## Check the running build and memory usage
+
+For an existing installation at `/Applications/LG TV.app`, run `安装修复版.command`.
+Unless explicitly overridden, it matches the installed leaf certificate to a
+valid signing identity by fingerprint, so identically named certificates can
+stay in the keychain. It preserves ad hoc signing for an ad hoc installation.
+The app, recovery helper and driver all use the selected identity.
+
+Run `检查已安装版本.command` to compare the installed binary with the last installation
+receipt, the build that wrote audio diagnostics, and the copy macOS currently
+resolves by bundle ID. This check does not launch the app. The menu shows
+the live build number. The installer verifies that a new diagnostics record
+matches the installed build and running process. It keeps the previous
+bundle as `previous/LG TV.app.backup` alongside a copy of the old diagnostics.
+
+Starting in build 16 the app samples physical memory footprint, heap usage,
+session and audio counters at startup, every five minutes while awake and
+before normal shutdown. The files `memory-history.jsonl` and
+`memory-previous.jsonl` in `~/Library/Application Support/LGTVMenu/` are
+local, limited to 512 KiB each, and contain no audio, keys or network addresses.
+The audio callback count resets when a route is rebuilt. The session invalidation
+counter measures delegate callbacks, not deallocation. After repeated short
+connections the app waits 5, 10, 20, 40 and then 60 seconds between attempts.
+A minute of connectivity or a fresh monitor after system wake resets the delay.
+
 ## MAC, SDDP and pairing
 
 The MAC field can stay empty for pairing and power-off. It is needed only for
@@ -193,6 +219,11 @@ messages plus loopback-only UDP transport checks and do not discover, pair,
 wake, shut down, or otherwise operate a TV.
 Send/receive deadlines return independently of URLSession cancellation callbacks.
 Tests also cover a callback that never returns, parent cancellation and late replies.
+The test script measures peak resident memory in a separate process after a warm-up.
+It completes 100,000 simulated receives with one-hour timeouts to catch queued timers.
+For a live comparison, export audio diagnostics twice during the same app run.
+Compare the changes in `subscription_updates` (including duplicates) and
+`monitor_attempts` (connection attempts) alongside LGTVMenu memory in Activity Monitor.
 
 Protocol references: [LG network power-on settings](https://www.lg.com/us/support/help-library/lg-tv-how-to-set-up-the-lg-thinq-app-on-your-lg-smart-tv--20152745625356),
 [Home Assistant webOS documentation](https://www.home-assistant.io/integrations/webostv/),

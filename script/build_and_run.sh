@@ -26,8 +26,12 @@ SWIFT_OPTIONS=(--package-path "$ROOT_DIR" --scratch-path "$OUTPUT_DIR/build"
     --cache-path "$OUTPUT_DIR/cache" --config-path "$OUTPUT_DIR/config" --security-path "$OUTPUT_DIR/security")
 
 if [[ "$MODE" == "--test" ]]; then
+    (cd "$ROOT_DIR" && /usr/bin/python3 -B -m unittest discover -s Tests -p 'test_signing_identity.py')
     bash "$ROOT_DIR/script/build_audio_component.sh" --test
     swift test "${SWIFT_OPTIONS[@]}"
+    swiftc -O "$ROOT_DIR"/Sources/LGTVCore/*.swift "$ROOT_DIR/script/check_deadline_memory.swift" \
+        -o "$OUTPUT_DIR/check_deadline_memory"
+    "$OUTPUT_DIR/check_deadline_memory"
     exit 0
 fi
 
@@ -54,8 +58,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <key>CFBundleName</key><string>LG TV</string>
 <key>CFBundleDisplayName</key><string>LG TV</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
-<key>CFBundleVersion</key><string>14</string>
+<key>CFBundleShortVersionString</key><string>0.2.3</string>
+<key>CFBundleVersion</key><string>17</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>

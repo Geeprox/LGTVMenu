@@ -20,4 +20,7 @@ void LGTVResetRouteStats(void);
 LGTVRouteStats LGTVGetRouteStats(void);
 // Client-side only; LGTVForwarder.c is deliberately excluded from the HAL bundle.
 OSStatus LGTVCreateRouteIOProc(AudioDeviceID device, uint32_t outputOffset, AudioDeviceIOProcID *proc);
+// Sampled by the menu app outside the audio callback.
+typedef struct { uint64_t footprintBytes; uint64_t heapBytes; } LGTVMemoryStats;
+LGTVMemoryStats LGTVGetMemoryStats(void);
 #endif
